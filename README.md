@@ -23,6 +23,8 @@ curl -fsSL https://your-hub/install.sh | sh -s -- --server https://your-hub --to
 安装脚本识别 systemd 与 OpenRC，二进制装到 `/opt/monitor/monitor-agent`，token 写入
 `/opt/monitor/agent.env`（0600）——和 hub 同一个目录，那台机器上只有这一处要看。
 
+Agent v1.3.0 起可在安装时附加 `--manage-upgrades`，以使用 Hub 的[后台批量升级](https://github.com/mghts/monitor#从后台批量升级-agent)。已安装的节点可用 `--upgrade --manage-upgrades` 启用，沿用原配置和 token。后台升级要求 HTTPS Hub，回环地址可使用 HTTP。
+
 ## 运行
 
 ```bash

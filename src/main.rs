@@ -1,6 +1,7 @@
 //! monitor-agent: reports one Linux host to a monitor hub over WebSocket.
 
 mod collect;
+mod upgrade;
 
 use std::time::Duration;
 
@@ -43,15 +44,16 @@ fn usage() -> ! {
                                 from what would be counted. Full names only.\n  \
            --insecure           Allow plain ws:// to a remote hub; the token\n                       \
                                 travels in the clear. Only for a hub reached\n                       \
-                                at ip:port with no TLS in front.\n",
+                                at ip:port with no TLS in front.\n  \
+           --version            Print the Agent version.\n  \
+           --supervise-agent-updates  Run the installed supervisor as the first argument.\n",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(2)
 }
 
-fn parse_args() -> Result<Args> {
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let (mut server, mut token, mut interval, mut iface, mut insecure) = (None, None, 1u64, None, false);
-    let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| usage());
         match arg.as_str() {
@@ -239,8 +241,20 @@ fn remaining(last_frame: Instant) -> Duration {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args = parse_args()?;
+    let mut arguments = std::env::args().skip(1).peekable();
+    if arguments.peek().is_some_and(|arg| arg == "--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let supervised = arguments.peek().is_some_and(|arg| arg == "--supervise-agent-updates");
+    if supervised {
+        arguments.next();
+    }
+    let args = parse_args(arguments)?;
     let url = ws_url(&args.server, args.insecure)?;
+    if supervised {
+        return upgrade::supervise(&url, &args.token).await;
+    }
     // Reported once at startup. install.sh hardens this unit with
     // ProtectHome=yes and a user of its own, which keep some disks out of the
     // totals. The unit file owns that decision, but the discrepancy must not go
@@ -272,6 +286,7 @@ async fn main() -> Result<()> {
         if counted.is_empty() { "none".to_owned() } else { counted.join(" ") }
     );
     let mut wait = 0u64;
+    let mut ready = std::env::var_os(upgrade::PROBE_ENV).is_some();
 
     loop {
         // Set by `session` once the handshake completes, so a connect that
@@ -279,7 +294,9 @@ async fn main() -> Result<()> {
         // that ran. `None` means never connected, which keeps the backoff
         // doubling.
         let mut connected = None;
-        if let Err(e) = session(&url, &args.token, &mut collector, args.interval, &mut connected).await {
+        if let Err(e) =
+            session(&url, &args.token, &mut collector, args.interval, &mut connected, &mut ready).await
+        {
             eprintln!("session ended: {}", causes(&e));
         }
         wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
@@ -358,6 +375,7 @@ async fn session(
     collector: &mut Collector,
     interval: u64,
     connected: &mut Option<Instant>,
+    ready: &mut bool,
 ) -> Result<()> {
     let request = authorized(url, token)?;
     let config =
@@ -424,6 +442,10 @@ async fn session(
                 let mut m = serde_json::to_value(collector.collect())?;
                 sticky.omit_unchanged(&mut m);
                 if let Err(e) = send(&mut ws, notify("report", m), remaining(last_frame)).await { break Err(e); }
+                if *ready {
+                    println!("{}", upgrade::READY);
+                    *ready = false;
+                }
             }
             _ = recheck.tick() => {
                 let fresh = collector.facts();

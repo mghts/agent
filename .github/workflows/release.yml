@@ -65,7 +65,7 @@ jobs:
           done
         env:
           AGENT_SIGNING_KEY: ${{ secrets.AGENT_SIGNING_KEY }}
-          # The hub's `AGENT_SIGNING_KEY` (src/main.rs in the hub repository).
+          # The Hub relay and the local Agent supervisor both trust this key.
           PUBLIC_KEY: |
             -----BEGIN PUBLIC KEY-----
             MCowBQYDK2VwAyEAE+tWsv3ptMHQBH5jHdTR94Uj1eUnLniA/NOeztUdBRg=
