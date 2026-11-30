@@ -28,6 +28,11 @@ Agent v1.3.0 起可在安装时附加 `--manage-upgrades`，以使用 Hub 的[�
 
 ### macOS 和 Windows
 
+支持桌面一键安装的 Hub 可在「节点」页生成命令。macOS 在当前用户的终端执行，Windows 在 PowerShell 执行。
+安装器从 Hub 下载并校验二进制，立即启动 Agent，并在当前用户下次登录时自动启动。升级时重新执行安装命令。
+
+### macOS 和 Windows 手动运行
+
 从 [Agent Releases](https://github.com/mghts/agent/releases) 下载 v1.4.0 或更新版本的二进制和同一版本的 `sha256sums.txt`。
 
 | 系统 | 文件 |
@@ -40,8 +45,7 @@ Agent v1.3.0 起可在安装时附加 `--manage-upgrades`，以使用 Hub 的[�
 用 `shasum -a 256 文件名`（macOS）或 `Get-FileHash 文件名 -Algorithm SHA256`（Windows）校验文件。确认与清单中的同名条目一致后，改名为 `monitor-agent`（macOS）或 `monitor-agent.exe`（Windows）。
 macOS 还需执行 `chmod +x monitor-agent`。
 
-在 Hub 的「节点」页添加节点，打开安装弹窗，选择目标系统，再从二进制所在目录运行生成的命令。
-Agent 在终端前台运行。按 Ctrl+C 停止，升级时校验并替换二进制，再使用原命令启动。批量注册与后台升级使用 Linux 安装器。
+启动参数见下文「运行」。手动启动的 Agent 在终端前台运行，按 Ctrl+C 停止。批量注册与后台升级使用 Linux 安装器。
 
 两种系统都会上报 CPU、内存、磁盘、网卡流量、进程数和运行时间。macOS 的磁盘指标取启动数据卷，Windows 统计本地可写的固定卷。
 TCP 和 UDP 数值以 `0` 占位，虚拟化类型留空。Windows 可在命令行手动给 `--iface` 传带空格的网卡名，例如 `--iface "Wi-Fi 2"`。
@@ -104,7 +108,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-推送 `v*` tag 后，`.github/workflows/release.yml` 构建各平台二进制并生成校验清单，Linux musl 构建另附签名。
+推送 `v*` tag 后，`.github/workflows/release.yml` 构建各平台二进制，并发布校验清单和签名。
 
 ## 许可
 
