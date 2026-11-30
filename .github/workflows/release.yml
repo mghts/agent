@@ -68,7 +68,7 @@ jobs:
           # The hub's `AGENT_SIGNING_KEY` (src/main.rs in the hub repository).
           PUBLIC_KEY: |
             -----BEGIN PUBLIC KEY-----
-            MCowBQYDK2VwAyEAmnxeKfh5WgpyEj7h8GqTQfKVNNvChbmrvuagBtxl7u8=
+            MCowBQYDK2VwAyEAE+tWsv3ptMHQBH5jHdTR94Uj1eUnLniA/NOeztUdBRg=
             -----END PUBLIC KEY-----
       # A manual dispatch builds and signs the binaries; only a tag publishes,
       # so the path can be exercised without cutting a release. gh ships on the
@@ -80,6 +80,6 @@ jobs:
           mkdir -p bin && mv monitor-agent-* bin/
           (cd bin && sha256sum monitor-agent-*-musl > sha256sums.txt)
           gh release create "$GITHUB_REF_NAME" bin/monitor-agent-* bin/sha256sums.txt \
-            --generate-notes --repo "$GITHUB_REPOSITORY"
+            --draft --generate-notes --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
