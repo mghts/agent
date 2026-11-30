@@ -20,7 +20,6 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 pub(crate) const PROBE_ENV: &str = "MONITOR_AGENT_UPGRADE_PROBE";
-pub(crate) const READY: &str = "monitor-agent-ready";
 
 const PUBLIC_KEY: [u8; 32] = [
     0x13, 0xeb, 0x56, 0xb2, 0xfd, 0xe9, 0xb4, 0xc1, 0xd0, 0x04, 0x7e, 0x63, 0x1d, 0xd4, 0xd1, 0xf7, 0x85,
@@ -232,7 +231,7 @@ async fn ready(child: &mut Child) -> Result<()> {
     let read = timeout(TRIAL_LIMIT, output.read_line(&mut line))
         .await
         .context("new Agent did not report in time")??;
-    if read == 0 || line.trim_end() != READY || child.try_wait()?.is_some() {
+    if read == 0 || line.trim_end() != crate::UPDATE_READY || child.try_wait()?.is_some() {
         bail!("the new Agent stopped before becoming ready");
     }
     Ok(())

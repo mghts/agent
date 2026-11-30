@@ -1,0 +1,201 @@
+//! macOS and Windows counters from their native system APIs via sysinfo.
+
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use sysinfo::{Disks, InterfaceOperationalState, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
+
+use super::{epoch, pick, totals, Facts, Ifaces, Metrics, Traffic};
+
+pub struct Collector {
+    ifaces: Ifaces,
+    system: System,
+    networks: Networks,
+    disks: Disks,
+    disk_sampled: Instant,
+    boot: String,
+    traffic: Traffic,
+}
+
+impl Collector {
+    pub fn new(ifaces: Ifaces) -> Result<Self> {
+        let mut system = System::new()?;
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+        let host = System::host_name().unwrap_or_default();
+        let boot = System::boot_time()?;
+        Ok(Self {
+            ifaces,
+            system,
+            networks: Networks::new_with_refreshed_list()?,
+            disks: Disks::new_with_refreshed_list()?,
+            disk_sampled: Instant::now(),
+            boot: format!("{}:{host}:{boot}", std::env::consts::OS),
+            traffic: Traffic::default(),
+        })
+    }
+
+    pub fn counted_ifaces(&self) -> Vec<String> {
+        let mut names: Vec<_> =
+            Self::counted(&self.networks, &self.ifaces).map(|(name, _, _)| name.to_owned()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn counted<'a>(networks: &'a Networks, ifaces: &'a Ifaces) -> impl Iterator<Item = (&'a str, u64, u64)> {
+        networks.iter().filter_map(|(name, data)| {
+            let name = name.to_str()?;
+            ifaces
+                .counts(name, || {
+                    default_interface(name) && data.operational_state() == InterfaceOperationalState::Up
+                })
+                .then(|| (name, data.total_received(), data.total_transmitted()))
+        })
+    }
+
+    pub fn capacities(&self) -> [(&'static str, u64); 3] {
+        [
+            ("mem_total", self.system.total_memory()),
+            ("swap_total", self.system.total_swap()),
+            ("disk_total", disk_usage(&self.disks).0),
+        ]
+    }
+
+    pub fn facts(&self) -> Facts {
+        let held = self
+            .networks
+            .iter()
+            .filter(|(name, data)| {
+                name.to_str().is_some_and(default_interface)
+                    && data.operational_state() == InterfaceOperationalState::Up
+            })
+            .flat_map(|(_, data)| data.ip_networks().iter().map(|network| network.addr))
+            .filter(reportable_address)
+            .collect::<Vec<_>>();
+        let (ipv4, ipv6) = pick(&held, &[]);
+        Facts {
+            hostname: System::host_name().unwrap_or_else(|_| "unknown".into()),
+            os: System::long_os_version().unwrap_or_else(|_| std::env::consts::OS.into()),
+            kernel: System::kernel_version().unwrap_or_default(),
+            arch: std::env::consts::ARCH.into(),
+            virt: String::new(),
+            cpu_name: self.system.cpus().first().map_or_else(String::new, |cpu| cpu.brand().into()),
+            cpu_cores: self.system.cpus().len() as u32,
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            ipv4,
+            ipv6,
+        }
+    }
+
+    pub fn collect(&mut self) -> Metrics {
+        self.system.refresh_cpu_usage();
+        self.system.refresh_memory();
+        self.system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        self.networks.refresh(true);
+        let now = Instant::now();
+        if now.duration_since(self.disk_sampled) >= Duration::from_secs(15) {
+            self.disks.refresh(true);
+            self.disk_sampled = now;
+        }
+        let (disk_total, disk_used) = disk_usage(&self.disks);
+        let counted: Vec<_> = Self::counted(&self.networks, &self.ifaces).collect();
+        let (net_rx_total, net_tx_total) = totals(&counted);
+        let boot_id = epoch(&self.boot, counted.iter().map(|(name, ..)| *name));
+        let (net_rx, net_tx) = self.traffic.rate(&counted, now);
+        let load = System::load_average()
+            .map_or([0.0; 3], |load| [load.one as f32, load.five as f32, load.fifteen as f32]);
+
+        Metrics {
+            boot_id,
+            iface: self.ifaces.spec.clone(),
+            uptime: System::uptime().unwrap_or_default(),
+            cpu: self.system.global_cpu_usage(),
+            load,
+            mem_total: self.system.total_memory(),
+            mem_used: self.system.used_memory(),
+            swap_total: self.system.total_swap(),
+            swap_used: self.system.used_swap(),
+            disk_total,
+            disk_used,
+            net_rx_total,
+            net_tx_total,
+            net_rx,
+            net_tx,
+            // The existing wire contract requires numbers for these fields.
+            tcp: 0,
+            udp: 0,
+            procs: self.system.processes().len() as u32,
+        }
+    }
+}
+
+fn reportable_address(ip: &IpAddr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && match ip {
+            IpAddr::V4(ip) => !ip.is_link_local(),
+            IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.segments()[..2] != [0x2606, 0x4700],
+        }
+}
+
+#[cfg(target_os = "macos")]
+fn default_interface(name: &str) -> bool {
+    !["lo", "anpi", "awdl", "llw", "utun", "bridge", "vmenet", "vmnet", "gif", "stf"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+#[cfg(windows)]
+fn default_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !["loopback", "vethernet", "vmware network adapter", "virtualbox host-only"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+#[cfg(target_os = "macos")]
+fn disk_usage(disks: &Disks) -> (u64, u64) {
+    use std::path::Path;
+    // APFS volumes in a container share capacity. Count the startup data
+    // volume once instead of adding the system snapshot and its siblings.
+    ["/System/Volumes/Data", "/"]
+        .iter()
+        .find_map(|mount| disks.iter().find(|disk| disk.mount_point() == Path::new(mount)))
+        .map_or((0, 0), |disk| {
+            (disk.total_space(), disk.total_space().saturating_sub(disk.available_space()))
+        })
+}
+
+#[cfg(windows)]
+fn disk_usage(disks: &Disks) -> (u64, u64) {
+    disks.iter().filter(|disk| !disk.is_removable() && !disk.is_read_only()).fold(
+        (0u64, 0u64),
+        |(total, used), disk| {
+            let capacity = disk.total_space();
+            (
+                total.saturating_add(capacity),
+                used.saturating_add(capacity.saturating_sub(disk.available_space())),
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_native_host_metrics() {
+        let mut collector = Collector::new(Ifaces::default()).unwrap();
+        let facts = collector.facts();
+        let report = collector.collect();
+        assert!(!facts.hostname.is_empty() && !facts.os.is_empty());
+        assert!(facts.cpu_cores > 0);
+        assert!(report.mem_total > 0 && report.mem_used <= report.mem_total);
+        assert!(report.disk_total > 0 && report.disk_used <= report.disk_total);
+        assert!(!report.boot_id.is_empty());
+        assert!(report.procs > 0);
+        assert!((0.0..=100.0).contains(&report.cpu));
+    }
+}

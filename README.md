@@ -1,18 +1,19 @@
 # monitor-agent
 
-[monitor](https://github.com/mghts/monitor) 的 Linux agent。采集本机指标，经 WebSocket 上报 hub。
+[monitor](https://github.com/mghts/monitor) 的节点 Agent。采集本机指标，经 WebSocket 上报 Hub。
 
-静态链接单文件，无运行时依赖，常驻内存数 MB。
+Linux 提供静态链接单文件。macOS 和 Windows 提供原生命令行二进制。
 
 ## 特性
 
-- 直接读 `/proc`、`/sys/class/net` 与 `statvfs`，不依赖 sysinfo
-- 内存对齐 `free(1)` 的 used 列，磁盘对齐 `df(1)` 的 Used 列
+- Linux 直接读 `/proc`、`/sys/class/net` 与 `statvfs`，内存对齐 `free(1)` 的 used 列，磁盘对齐 `df(1)` 的 Used 列
 - 无状态：不写文件，不保存跨重启的数据，流量累加由 hub 负责
 - token 走 `Authorization` 头，不进反向代理的 access log
 - 非回环地址拒绝明文 `ws://`
 
 ## 安装
+
+### Linux
 
 在 hub 的面板添加节点，复制生成的命令在目标主机执行：
 
@@ -24,6 +25,26 @@ curl -fsSL https://your-hub/install.sh | sh -s -- --server https://your-hub --to
 `/opt/monitor/agent.env`（0600）——和 hub 同一个目录，那台机器上只有这一处要看。
 
 Agent v1.3.0 起可在安装时附加 `--manage-upgrades`，以使用 Hub 的[后台批量升级](https://github.com/mghts/monitor#从后台批量升级-agent)。已安装的节点可用 `--upgrade --manage-upgrades` 启用，沿用原配置和 token。后台升级要求 HTTPS Hub，回环地址可使用 HTTP。
+
+### macOS 和 Windows
+
+从 [Agent Releases](https://github.com/mghts/agent/releases) 下载 v1.4.0 或更新版本的二进制和同一版本的 `sha256sums.txt`。
+
+| 系统 | 文件 |
+|---|---|
+| macOS Apple Silicon | `monitor-agent-aarch64-apple-darwin` |
+| macOS Intel | `monitor-agent-x86_64-apple-darwin` |
+| Windows x64 | `monitor-agent-x86_64-pc-windows-msvc.exe` |
+| Windows ARM64 | `monitor-agent-aarch64-pc-windows-msvc.exe` |
+
+用 `shasum -a 256 文件名`（macOS）或 `Get-FileHash 文件名 -Algorithm SHA256`（Windows）校验文件。确认与清单中的同名条目一致后，改名为 `monitor-agent`（macOS）或 `monitor-agent.exe`（Windows）。
+macOS 还需执行 `chmod +x monitor-agent`。
+
+在 Hub 的「节点」页添加节点，打开安装弹窗，选择目标系统，再从二进制所在目录运行生成的命令。
+Agent 在终端前台运行。按 Ctrl+C 停止，升级时校验并替换二进制，再使用原命令启动。批量注册与后台升级使用 Linux 安装器。
+
+两种系统都会上报 CPU、内存、磁盘、网卡流量、进程数和运行时间。macOS 的磁盘指标取启动数据卷，Windows 统计本地可写的固定卷。
+TCP 和 UDP 数值以 `0` 占位，虚拟化类型留空。Windows 可在命令行手动给 `--iface` 传带空格的网卡名，例如 `--iface "Wi-Fi 2"`。
 
 ## 运行
 
@@ -40,7 +61,7 @@ monitor-agent --server https://your-hub --token <token>
 
 ### 统计哪些网卡的流量
 
-默认规则是同一份线上的字节只数一次：lo、容器与虚拟机网卡、隧道不计；bond、网桥、VLAN、macvlan
+在 Linux 上，默认规则是同一份线上的字节只数一次：lo、容器与虚拟机网卡、隧道不计；bond、网桥、VLAN、macvlan
 这类叠在别的网卡上的设备也不计，只计它们底下的那块。除了按名字，还按内核给出的链路类型、`DEVTYPE`、
 `lower_*` 链接和所属网桥判断，改过名的隧道、网桥，以及挂在网桥上的虚拟机 tap（如 libvirt 的 `vnet0`）
 和容器 veth 同样认得出。PPPoE 只认 OpenWrt 的 `pppoe-wan`：pppd 拨号的
@@ -64,8 +85,8 @@ monitor-agent --server https://your-hub --token <token>
 - **`Facts`** 连接时上报一次：主机名、系统、内核、架构、虚拟化类型、CPU 型号与核数、内存与磁盘总量、本机 IPv4 / IPv6（每族一个，公网地址优先；IPv6 不取临时地址和已废弃地址）
 - **`Metrics`** 每 `--interval` 秒上报：CPU、负载、内存、swap、磁盘、网卡收发速率与内核累计计数器、TCP / UDP 连接数、进程数、运行时间
 
-`net_rx_total` / `net_tx_total` 为所计网卡的内核 lifetime 计数器之和，原样上报；`boot_id` 取自
-`/proc/sys/kernel/random/boot_id`，后接 `/` 与所计网卡集合的摘要，标明这两个读数在哪段区间内可以相减，
+`net_rx_total` / `net_tx_total` 为所计网卡的内核 lifetime 计数器之和，原样上报。Linux 的 `boot_id` 取自
+`/proc/sys/kernel/random/boot_id`，macOS 和 Windows 使用主机名和启动时间，后接 `/` 与所计网卡集合的摘要，标明这两个读数在哪段区间内可以相减，
 是 hub 判定计数器重新开始的唯一依据，**不要删**。`iface` 回报当前的 `--iface`，供面板显示与预填。
 
 连接 hub 时逐个尝试解析出的地址，除最后一个外每个限 5 秒。网卡上只有内网 IPv4（NAT）时先连 hub 的
@@ -83,7 +104,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-发布产物为 musl 静态链接二进制，推送 `v*` tag 由 `.github/workflows/release.yml` 构建。
+推送 `v*` tag 后，`.github/workflows/release.yml` 构建各平台二进制并生成校验清单，Linux musl 构建另附签名。
 
 ## 许可
 

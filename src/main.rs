@@ -1,7 +1,10 @@
-//! monitor-agent: reports one Linux host to a monitor hub over WebSocket.
+//! monitor-agent: reports one host to a monitor hub over WebSocket.
 
 mod collect;
+#[cfg(target_os = "linux")]
 mod upgrade;
+
+const UPDATE_READY: &str = "monitor-agent-ready";
 
 use std::time::Duration;
 
@@ -46,7 +49,7 @@ fn usage() -> ! {
                                 travels in the clear. Only for a hub reached\n                       \
                                 at ip:port with no TLS in front.\n  \
            --version            Print the Agent version.\n  \
-           --supervise-agent-updates  Run the installed supervisor as the first argument.\n",
+           --supervise-agent-updates  Run the installed Linux supervisor as the first argument.\n",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(2)
@@ -253,30 +256,19 @@ async fn main() -> Result<()> {
     let args = parse_args(arguments)?;
     let url = ws_url(&args.server, args.insecure)?;
     if supervised {
+        #[cfg(target_os = "linux")]
         return upgrade::supervise(&url, &args.token).await;
+        #[cfg(not(target_os = "linux"))]
+        bail!("managed upgrades are available only on Linux");
     }
     // Reported once at startup. install.sh hardens this unit with
     // ProtectHome=yes and a user of its own, which keep some disks out of the
     // totals. The unit file owns that decision, but the discrepancy must not go
     // unreported. PID 1's table names every disk the sandbox hides; where /proc
     // hides PID 1, this namespace's own table still shows a covered /home.
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    match std::fs::read_to_string("/proc/1/mounts") {
-        Ok(host) => {
-            for mount in collect::hidden_mounts(&host, &mounts) {
-                eprintln!("{mount} is not visible to this service and is not counted toward disk totals");
-            }
-        }
-        Err(_) => {
-            for mount in collect::shadowed_mounts(&mounts) {
-                eprintln!("{mount} is covered by another mount and is not counted toward disk totals");
-            }
-        }
-    }
-    for (mount, e) in collect::unreadable_mounts(&mounts) {
-        eprintln!("{mount} cannot be read ({e}) and is not counted toward disk totals");
-    }
-    let mut collector = Collector::new(args.ifaces);
+    #[cfg(target_os = "linux")]
+    collect::warn_about_mounts();
+    let mut collector = Collector::new(args.ifaces)?;
     // Reported once at startup: an interface summed twice otherwise shows only
     // as a total twice the real one. One listed in --iface but absent here,
     // such as a PPPoE link not yet dialled, is counted once it appears.
@@ -286,7 +278,10 @@ async fn main() -> Result<()> {
         if counted.is_empty() { "none".to_owned() } else { counted.join(" ") }
     );
     let mut wait = 0u64;
+    #[cfg(target_os = "linux")]
     let mut ready = std::env::var_os(upgrade::PROBE_ENV).is_some();
+    #[cfg(not(target_os = "linux"))]
+    let mut ready = false;
 
     loop {
         // Set by `session` once the handshake completes, so a connect that
@@ -443,7 +438,7 @@ async fn session(
                 sticky.omit_unchanged(&mut m);
                 if let Err(e) = send(&mut ws, notify("report", m), remaining(last_frame)).await { break Err(e); }
                 if *ready {
-                    println!("{}", upgrade::READY);
+                    println!("{UPDATE_READY}");
                     *ready = false;
                 }
             }
@@ -900,7 +895,9 @@ mod tests {
     /// A listener whose accept queue is full drops further SYNs rather than
     /// refusing them: a black hole on loopback. The clock is paused, so the
     /// fallback deadline elapses as soon as nothing else can progress, while
-    /// without it the connect would wait out the kernel's SYN retries.
+    /// without it the connect would wait out Linux's SYN retries. Other
+    /// platforms do not have the same listen(0) queue semantics.
+    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn a_black_holed_address_gives_way_to_the_next_within_the_fallback() {
         let hole = tokio::net::TcpSocket::new_v4().unwrap();

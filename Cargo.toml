@@ -1,9 +1,9 @@
 [package]
 name = "monitor-agent"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
 license = "MIT"
-description = "Linux monitoring agent for the monitor hub"
+description = "Lightweight monitoring agent for the monitor hub"
 repository = "https://github.com/mghts/agent"
 
 [dependencies]
@@ -13,15 +13,20 @@ serde_json = "1"
 # A single-threaded runtime suffices: one report every few seconds plus a
 # handful of TCP probes.
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "io-util", "process", "signal"] }
-rustix = { version = "1", features = ["fs", "process"] }
-ring = "0.17"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 # tokio-tungstenite leaves the crypto provider to the caller: rustls
 # selects one automatically only when exactly one provider feature is enabled.
 # Without this the agent panics on its first wss:// connection.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 if-addrs = "0.15.0"
+ring = "0.17"
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk", "network"] }
 
 [dev-dependencies]
 # Only the tests need a movable clock; the write-deadline arithmetic spans

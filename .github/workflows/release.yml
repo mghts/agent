@@ -13,10 +13,22 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BIN_EXT: ${{ endsWith(matrix.target, '-windows-msvc') && '.exe' || '' }}
+      RUSTFLAGS: ${{ endsWith(matrix.target, '-windows-msvc') && '-C target-feature=+crt-static' || '' }}
     strategy:
       matrix:
-        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v7
       # A v* tag can be neither moved nor deleted, so one that disagrees with the
@@ -28,15 +40,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo install --locked cross
-      - run: cross build --release --locked --target ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: |
+          cargo install --locked cross
+          cross build --release --locked --target ${{ matrix.target }}
+      - if: runner.os != 'Linux'
+        run: cargo build --release --locked --target ${{ matrix.target }}
       # install.sh downloads exactly this name; changing it breaks every
       # install command the hub issues.
-      - run: cp "target/${{ matrix.target }}/release/monitor-agent" "monitor-agent-${{ matrix.target }}"
+      - run: cp "target/${{ matrix.target }}/release/monitor-agent$BIN_EXT" "monitor-agent-${{ matrix.target }}$BIN_EXT"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
-          path: monitor-agent-${{ matrix.target }}
+          path: monitor-agent-${{ matrix.target }}${{ env.BIN_EXT }}
 
   release:
     needs: build
@@ -59,6 +75,7 @@ jobs:
           trap 'rm -f "$RUNNER_TEMP/key.pem"' EXIT
           printf '%s\n' "$AGENT_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
           printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/pub.pem"
+          sha256sum monitor-agent-* > sha256sums.txt
           for b in monitor-agent-*-musl; do
             openssl pkeyutl -sign -inkey "$RUNNER_TEMP/key.pem" -rawin -in "$b" -out "$b.sig"
             openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in "$b" -sigfile "$b.sig"
@@ -73,13 +90,10 @@ jobs:
       # A manual dispatch builds and signs the binaries; only a tag publishes,
       # so the path can be exercised without cutting a release. gh ships on the
       # runner, keeping a third-party action out of the contents:write step.
-      # sha256sums.txt is generated inside bin/, so the names in it are bare; the
-      # `*-musl` glob keeps the signatures beside the binaries out of it.
+      # The checksums are computed before the Linux signatures are written.
       - if: startsWith(github.ref, 'refs/tags/')
         run: |
-          mkdir -p bin && mv monitor-agent-* bin/
-          (cd bin && sha256sum monitor-agent-*-musl > sha256sums.txt)
-          gh release create "$GITHUB_REF_NAME" bin/monitor-agent-* bin/sha256sums.txt \
+          gh release create "$GITHUB_REF_NAME" monitor-agent-* sha256sums.txt \
             --draft --generate-notes --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
