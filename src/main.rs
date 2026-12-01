@@ -1,7 +1,6 @@
 //! monitor-agent: reports one host to a monitor hub over WebSocket.
 
 mod collect;
-#[cfg(target_os = "linux")]
 mod upgrade;
 
 const UPDATE_READY: &str = "monitor-agent-ready";
@@ -49,7 +48,7 @@ fn usage() -> ! {
                                 travels in the clear. Only for a hub reached\n                       \
                                 at ip:port with no TLS in front.\n  \
            --version            Print the Agent version.\n  \
-           --supervise-agent-updates  Run the installed Linux supervisor as the first argument.\n",
+           --supervise-agent-updates  Run the installed supervisor as the first argument.\n",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(2)
@@ -249,6 +248,11 @@ async fn main() -> Result<()> {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if arguments.peek().is_some_and(|arg| arg == "--managed-upgrade-capability") {
+        println!("desktop-supervisor-v1");
+        return Ok(());
+    }
     let supervised = arguments.peek().is_some_and(|arg| arg == "--supervise-agent-updates");
     if supervised {
         arguments.next();
@@ -256,11 +260,10 @@ async fn main() -> Result<()> {
     let args = parse_args(arguments)?;
     let url = ws_url(&args.server, args.insecure)?;
     if supervised {
-        #[cfg(target_os = "linux")]
         return upgrade::supervise(&url, &args.token).await;
-        #[cfg(not(target_os = "linux"))]
-        bail!("managed upgrades are available only on Linux");
     }
+    #[cfg(any(target_os = "macos", windows))]
+    upgrade::watch_supervisor()?;
     // Reported once at startup. install.sh hardens this unit with
     // ProtectHome=yes and a user of its own, which keep some disks out of the
     // totals. The unit file owns that decision, but the discrepancy must not go
@@ -278,10 +281,7 @@ async fn main() -> Result<()> {
         if counted.is_empty() { "none".to_owned() } else { counted.join(" ") }
     );
     let mut wait = 0u64;
-    #[cfg(target_os = "linux")]
     let mut ready = std::env::var_os(upgrade::PROBE_ENV).is_some();
-    #[cfg(not(target_os = "linux"))]
-    let mut ready = false;
 
     loop {
         // Set by `session` once the handshake completes, so a connect that

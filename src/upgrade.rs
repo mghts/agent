@@ -1,21 +1,32 @@
-//! Optional local supervisor. The installer keeps this launcher root-owned and runs it as
-//! monitor-agent. Installed updates are verified again and executed from a sealed Linux memfd.
+//! The installed supervisor verifies each release and keeps the previous worker until a trial reports.
+//! Linux runs signed workers from sealed memory. Desktop installers run this supervisor as their user.
+
+#[cfg(any(target_os = "macos", windows))]
+mod desktop;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use desktop::watch_supervisor;
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "linux", windows))]
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use ring::signature::{UnparsedPublicKey, ED25519};
-use rustix::fs::{fcntl_add_seals, flock, memfd_create, FlockOperation, MemfdFlags, SealFlags};
+#[cfg(target_os = "linux")]
+use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
@@ -25,13 +36,16 @@ const PUBLIC_KEY: [u8; 32] = [
     0x13, 0xeb, 0x56, 0xb2, 0xfd, 0xe9, 0xb4, 0xc1, 0xd0, 0x04, 0x7e, 0x63, 0x1d, 0xd4, 0xd1, 0xf7, 0x85,
     0x23, 0xd5, 0xe5, 0x27, 0x2e, 0x78, 0x80, 0xfc, 0xd3, 0x9e, 0xce, 0xd5, 0x1d, 0x05, 0x18,
 ];
-const ARCH: &str = std::env::consts::ARCH;
+#[cfg(target_os = "linux")]
+const TARGET: &str = std::env::consts::ARCH;
 const SIGNATURE_LEN: usize = 64;
 const MAX_BUNDLE: usize = (16 << 20) + SIGNATURE_LEN;
 const MAX_SAVED: usize = MAX_BUNDLE + 64;
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const TRIAL_LIMIT: Duration = Duration::from_secs(45);
 const INSTALLED_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.split('.');
@@ -48,12 +62,7 @@ fn verified_bundle<'a>(key: &[u8], bundle: &'a [u8]) -> Result<&'a [u8]> {
     if bundle.len() > MAX_BUNDLE {
         bail!("Agent package exceeds the download limit");
     }
-    let machine: u16 = match ARCH {
-        "x86_64" => 62,
-        "aarch64" => 183,
-        _ => bail!("managed updates do not support {ARCH}"),
-    };
-    if binary.get(..6) != Some(b"\x7fELF\x02\x01") || binary.get(18..20) != Some(&machine.to_le_bytes()) {
+    if !built_for_host(binary) {
         bail!("Agent package has the wrong executable format or architecture");
     }
     UnparsedPublicKey::new(&ED25519, key)
@@ -62,37 +71,81 @@ fn verified_bundle<'a>(key: &[u8], bundle: &'a [u8]) -> Result<&'a [u8]> {
     Ok(binary)
 }
 
+#[cfg(target_os = "linux")]
+fn built_for_host(binary: &[u8]) -> bool {
+    let machine = match TARGET {
+        "x86_64" => 62u16,
+        "aarch64" => 183,
+        _ => return false,
+    };
+    binary.starts_with(b"\x7fELF\x02\x01") && binary.get(18..20) == Some(&machine.to_le_bytes())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+use desktop::built_for_host;
+
 struct Program {
     version: String,
+    #[cfg(target_os = "linux")]
     file: Option<File>,
+    #[cfg(any(target_os = "macos", windows))]
+    executable: Option<desktop::Executable>,
+}
+
+struct Worker {
+    child: Child,
+    // Child::wait would close stdin. Keep the write end alive until this worker is dropped.
+    #[cfg(any(target_os = "macos", windows))]
+    _lifetime: tokio::process::ChildStdin,
 }
 
 impl Program {
     fn original() -> Self {
-        Self { version: INSTALLED_VERSION.to_owned(), file: None }
+        Self {
+            version: INSTALLED_VERSION.to_owned(),
+            #[cfg(target_os = "linux")]
+            file: None,
+            #[cfg(any(target_os = "macos", windows))]
+            executable: None,
+        }
     }
 
     fn command(&self) -> Result<Command> {
-        let path = match &self.file {
+        #[cfg(target_os = "linux")]
+        let installed = match &self.file {
             Some(file) => PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())),
             None => std::env::current_exe()?,
         };
-        let mut command = Command::new(path);
+        #[cfg(any(target_os = "macos", windows))]
+        let installed = match &self.executable {
+            Some(executable) => executable.path.clone(),
+            None => std::env::current_exe()?,
+        };
+        let mut command = Command::new(installed);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         command.kill_on_drop(true).env_remove(PROBE_ENV);
         Ok(command)
     }
 
-    async fn from_bundle(target: &str, bundle: &[u8]) -> Result<Self> {
+    async fn from_bundle(
+        target: &str,
+        bundle: &[u8],
+        _directory: &Path,
+        _active: Option<&Self>,
+    ) -> Result<Self> {
         let binary = verified_bundle(&PUBLIC_KEY, bundle)?;
-        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
-        let fd = match memfd_create("monitor-agent", flags | MemfdFlags::EXEC) {
-            Err(rustix::io::Errno::INVAL) => memfd_create("monitor-agent", flags)?,
-            result => result?,
+        #[cfg(target_os = "linux")]
+        let program = Self { version: target.to_owned(), file: Some(sealed_binary(binary)?) };
+        #[cfg(any(target_os = "macos", windows))]
+        let program = Self {
+            version: target.to_owned(),
+            executable: Some(desktop::Executable::write(
+                _directory,
+                binary,
+                _active.and_then(|active| active.executable.as_ref()),
+            )?),
         };
-        let mut file = File::from(fd);
-        file.write_all(binary)?;
-        fcntl_add_seals(&file, SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE | SealFlags::SEAL)?;
-        let program = Self { version: target.to_owned(), file: Some(file) };
         let result = timeout(Duration::from_secs(5), program.command()?.arg("--version").output()).await??;
         if !result.status.success() || std::str::from_utf8(&result.stdout)?.trim() != target {
             bail!("the signed Agent binary does not match the requested version");
@@ -100,14 +153,37 @@ impl Program {
         Ok(program)
     }
 
-    fn launch(&self, args: &[OsString], trial: bool) -> Result<Child> {
+    fn launch(&self, args: &[OsString], trial: bool) -> Result<Worker> {
         let mut command = self.command()?;
-        command.args(args).stdin(Stdio::null());
+        command.args(args);
+        #[cfg(target_os = "linux")]
+        command.stdin(Stdio::null());
+        #[cfg(any(target_os = "macos", windows))]
+        command.stdin(Stdio::piped()).env(desktop::PARENT_PIPE_ENV, "1");
         if trial {
             command.stdout(Stdio::piped()).env(PROBE_ENV, "1");
         }
-        Ok(command.spawn()?)
+        #[allow(unused_mut)]
+        let mut child = command.spawn()?;
+        Ok(Worker {
+            #[cfg(any(target_os = "macos", windows))]
+            _lifetime: child.stdin.take().context("missing Agent supervisor pipe")?,
+            child,
+        })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn sealed_binary(binary: &[u8]) -> Result<File> {
+    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+    let fd = match memfd_create("monitor-agent", flags | MemfdFlags::EXEC) {
+        Err(rustix::io::Errno::INVAL) => memfd_create("monitor-agent", flags)?,
+        result => result?,
+    };
+    let mut file = File::from(fd);
+    file.write_all(binary)?;
+    fcntl_add_seals(&file, SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE | SealFlags::SEAL)?;
+    Ok(file)
 }
 
 #[derive(Deserialize)]
@@ -134,7 +210,17 @@ impl Hub<'_> {
         limit: usize,
         seconds: &str,
     ) -> Result<Vec<u8>> {
-        let mut command = Command::new("curl");
+        #[cfg(windows)]
+        let curl = PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
+            .join("System32")
+            .join("curl.exe");
+        #[cfg(target_os = "macos")]
+        let curl = "/usr/bin/curl";
+        #[cfg(target_os = "linux")]
+        let curl = "curl";
+        let mut command = Command::new(curl);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         command
             .args([
                 "-q",
@@ -181,12 +267,18 @@ impl Hub<'_> {
     }
 
     async fn poll(&self, version: &str) -> Result<Option<Offer>> {
-        let data = self.request(&format!("/api/agent/upgrade?version={version}"), None, 1024, "10").await?;
+        #[cfg(target_os = "linux")]
+        let path = format!("/api/agent/upgrade?version={version}");
+        #[cfg(any(target_os = "macos", windows))]
+        let path = format!("/api/agent/upgrade/desktop?version={version}&target={}", desktop::TARGET);
+        let data = self.request(&path, None, 1024, "10").await?;
         Ok(serde_json::from_slice::<PollReply>(&data)?.upgrade)
     }
 
     async fn download(&self, id: u64) -> Result<Vec<u8>> {
-        self.request(&format!("/api/agent/upgrade/{ARCH}/{id}"), None, MAX_BUNDLE, "80").await
+        #[cfg(any(target_os = "macos", windows))]
+        use desktop::TARGET;
+        self.request(&format!("/api/agent/upgrade/{TARGET}/{id}"), None, MAX_BUNDLE, "80").await
     }
 
     async fn failed(&self, id: u64) {
@@ -196,7 +288,7 @@ impl Hub<'_> {
     }
 }
 
-async fn saved_program(path: &Path) -> Result<Program> {
+async fn saved_program(path: &Path, directory: &Path) -> Result<Program> {
     let mut bytes = Vec::new();
     File::open(path)?.take((MAX_SAVED + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_SAVED {
@@ -208,17 +300,17 @@ async fn saved_program(path: &Path) -> Result<Program> {
     if !newer(target, INSTALLED_VERSION) {
         bail!("stored Agent is no newer than the installed launcher");
     }
-    Program::from_bundle(target, &bytes[delimiter + 1..]).await
+    Program::from_bundle(target, &bytes[delimiter + 1..], directory, None).await
 }
 
 fn stage(path: &Path, target: &str, bundle: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(target_os = "linux")]
+    options.create(true).truncate(true).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    #[cfg(any(target_os = "macos", windows))]
+    desktop::recreate_file(&mut options, path)?;
+    let mut file = options.open(path)?;
     writeln!(file, "{target}")?;
     file.write_all(bundle)?;
     file.sync_all()?;
@@ -238,7 +330,7 @@ async fn ready(child: &mut Child) -> Result<()> {
 }
 
 async fn activate(
-    worker: &mut Child,
+    worker: &mut Worker,
     active: &Program,
     candidate: &Program,
     args: &[OsString],
@@ -246,17 +338,17 @@ async fn activate(
     saved: &Path,
 ) -> Result<()> {
     // The previous version is still recorded on disk until the trial reports to the Hub.
-    if worker.try_wait()?.is_none() {
-        worker.kill().await?;
+    if worker.child.try_wait()?.is_none() {
+        worker.child.kill().await?;
     }
     let trial = async {
         let mut next = candidate.launch(args, true)?;
-        if let Err(error) = ready(&mut next).await {
-            let _ = next.kill().await;
+        if let Err(error) = ready(&mut next.child).await {
+            let _ = next.child.kill().await;
             return Err(error);
         }
         if let Err(error) = fs::rename(staged, saved) {
-            let _ = next.kill().await;
+            let _ = next.child.kill().await;
             return Err(error.into());
         }
         Ok(next)
@@ -278,7 +370,7 @@ async fn run(hub: Option<Hub<'_>>, directory: &Path, args: &[OsString]) -> Resul
     let saved = directory.join("current.bundle");
     let staged = directory.join("staged.bundle");
     let mut active = if saved.exists() {
-        saved_program(&saved).await.unwrap_or_else(|error| {
+        saved_program(&saved, directory).await.unwrap_or_else(|error| {
             eprintln!("starting the installed Agent: {error:#}");
             Program::original()
         })
@@ -288,7 +380,7 @@ async fn run(hub: Option<Hub<'_>>, directory: &Path, args: &[OsString]) -> Resul
     let mut worker = active.launch(args, false)?;
     let Some(hub) = hub else {
         eprintln!("managed upgrades require an HTTPS Hub or a loopback address");
-        let status = worker.wait().await?;
+        let status = worker.child.wait().await?;
         bail!("Agent process exited: {status}");
     };
     let mut ticker = interval(POLL_INTERVAL);
@@ -296,7 +388,7 @@ async fn run(hub: Option<Hub<'_>>, directory: &Path, args: &[OsString]) -> Resul
     let mut attempted = None;
     loop {
         tokio::select! {
-            child = worker.wait() => {
+            child = worker.child.wait() => {
                 let status = child?;
                 bail!("Agent process exited: {status}");
             }
@@ -311,7 +403,7 @@ async fn run(hub: Option<Hub<'_>>, directory: &Path, args: &[OsString]) -> Resul
                         bail!("refusing a managed upgrade to a version that is not newer");
                     }
                     let bundle = hub.download(offer.id).await?;
-                    let candidate = Program::from_bundle(&offer.version, &bundle).await?;
+                    let candidate = Program::from_bundle(&offer.version, &bundle, directory, Some(&active)).await?;
                     stage(&staged, &offer.version, &bundle)?;
                     activate(&mut worker, &active, &candidate, args, &staged, &saved).await?;
                     Ok(candidate)
@@ -333,6 +425,7 @@ async fn run(hub: Option<Hub<'_>>, directory: &Path, args: &[OsString]) -> Resul
 }
 
 pub(crate) async fn supervise(url: &str, token: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
     if rustix::process::geteuid().is_root() {
         bail!("managed upgrades must run under the unprivileged monitor-agent user");
     }
@@ -344,22 +437,32 @@ pub(crate) async fn supervise(url: &str, token: &str) -> Result<()> {
     let loopback =
         base.strip_prefix("ws://").filter(|_| crate::is_loopback(base)).map(|rest| format!("http://{rest}"));
     let hub = secure.or(loopback).map(|base| Hub { base, token });
+    #[cfg(target_os = "linux")]
     let directory = std::env::var_os("MONITOR_AGENT_UPDATE_STATE")
         .map_or_else(|| PathBuf::from("/var/lib/monitor-agent"), PathBuf::from);
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(directory.join("supervisor.lock"))?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)
-        .context("another managed Agent is already running")?;
+    #[cfg(any(target_os = "macos", windows))]
+    let directory = desktop::state_directory()?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    #[cfg(target_os = "linux")]
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let lock = options.open(directory.join("supervisor.lock"))?;
+    lock.try_lock().context("another managed Agent is already running")?;
     let args: Vec<_> = std::env::args_os().skip(2).collect();
+    #[cfg(windows)]
+    return run(hub, &directory, &args).await;
+    #[cfg(unix)]
+    wait_for_stop(run(hub, &directory, &args)).await
+}
+
+#[cfg(unix)]
+async fn wait_for_stop(run: impl std::future::Future<Output = Result<()>>) -> Result<()> {
     let mut stop = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
-        result = run(hub, &directory, &args) => result,
+        result = run => result,
         _ = stop.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     }
@@ -381,18 +484,28 @@ mod tests {
     fn signed_packages_reject_different_bytes_and_the_wrong_architecture() {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-        let mut elf = [0u8; 32];
-        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        let machine = if ARCH == "x86_64" { 62u16 } else { 183 };
-        elf[18..20].copy_from_slice(&machine.to_le_bytes());
-        let mut bundle = key.sign(&elf).as_ref().to_vec();
-        bundle.extend(elf);
-        assert_eq!(verified_bundle(key.public_key().as_ref(), &bundle).unwrap(), elf);
-        bundle[64 + 25] ^= 1;
+        #[cfg(target_os = "linux")]
+        let (mut binary, machine_offset) = {
+            let mut elf = [0u8; 32];
+            elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            let machine = if TARGET == "x86_64" { 62u16 } else { 183 };
+            elf[18..20].copy_from_slice(&machine.to_le_bytes());
+            (elf.to_vec(), 18)
+        };
+        #[cfg(any(target_os = "macos", windows))]
+        let (mut binary, machine_offset) = {
+            let binary = desktop::test_binary();
+            let offset = binary.len() - if cfg!(windows) { 2 } else { 4 };
+            (binary, offset)
+        };
+        let mut bundle = key.sign(&binary).as_ref().to_vec();
+        bundle.extend(&binary);
+        assert_eq!(verified_bundle(key.public_key().as_ref(), &bundle).unwrap(), binary);
+        bundle[0] ^= 1;
         assert!(verified_bundle(key.public_key().as_ref(), &bundle).is_err());
-        elf[18] ^= 1;
-        let mut bundle = key.sign(&elf).as_ref().to_vec();
-        bundle.extend(elf);
+        binary[machine_offset] ^= 1;
+        let mut bundle = key.sign(&binary).as_ref().to_vec();
+        bundle.extend(binary);
         assert!(verified_bundle(key.public_key().as_ref(), &bundle).is_err());
     }
 }

@@ -29,7 +29,7 @@ Agent v1.3.0 起可在安装时附加 `--manage-upgrades`，以使用 Hub 的[�
 ### macOS 和 Windows
 
 支持桌面一键安装的 Hub 可在「节点」页生成命令。macOS 在当前用户的终端执行，Windows 在 PowerShell 执行。
-安装器从 Hub 下载并校验二进制，立即启动 Agent，并在当前用户下次登录时自动启动。升级时重新执行安装命令。
+安装器从 Hub 下载并校验二进制，立即启动 Agent，并在当前用户下次登录时自动启动。Hub v1.8.0 和 Agent v1.5.0 起支持在「更新」页一键升级。已安装旧版的节点需先用原节点的安装命令升级一次。
 
 ### macOS 和 Windows 手动运行
 
@@ -45,7 +45,7 @@ Agent v1.3.0 起可在安装时附加 `--manage-upgrades`，以使用 Hub 的[�
 用 `shasum -a 256 文件名`（macOS）或 `Get-FileHash 文件名 -Algorithm SHA256`（Windows）校验文件。确认与清单中的同名条目一致后，改名为 `monitor-agent`（macOS）或 `monitor-agent.exe`（Windows）。
 macOS 还需执行 `chmod +x monitor-agent`。
 
-启动参数见下文「运行」。手动启动的 Agent 在终端前台运行，按 Ctrl+C 停止。批量注册与后台升级使用 Linux 安装器。
+启动参数见下文「运行」。手动启动的 Agent 在终端前台运行，按 Ctrl+C 停止。桌面节点通过 Hub 安装器启用后台升级。
 
 两种系统都会上报 CPU、内存、磁盘、网卡流量、进程数和运行时间。macOS 的磁盘指标取启动数据卷，Windows 统计本地可写的固定卷。
 TCP 和 UDP 数值以 `0` 占位，虚拟化类型留空。Windows 可在命令行手动给 `--iface` 传带空格的网卡名，例如 `--iface "Wi-Fi 2"`。

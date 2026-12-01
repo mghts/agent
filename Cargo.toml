@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight monitoring agent for the monitor hub"
@@ -19,10 +19,10 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 # Without this the agent panics on its first wss:// connection.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+ring = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 if-addrs = "0.15.0"
-ring = "0.17"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
