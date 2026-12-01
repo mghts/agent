@@ -48,7 +48,10 @@ macOS 还需执行 `chmod +x monitor-agent`。
 启动参数见下文「运行」。手动启动的 Agent 在终端前台运行，按 Ctrl+C 停止。桌面节点通过 Hub 安装器启用后台升级。
 
 两种系统都会上报 CPU、内存、磁盘、网卡流量、进程数和运行时间。macOS 的磁盘指标取启动数据卷，Windows 统计本地可写的固定卷。
-TCP 和 UDP 数值以 `0` 占位，虚拟化类型留空。Windows 可在命令行手动给 `--iface` 传带空格的网卡名，例如 `--iface "Wi-Fi 2"`。
+TCP 和 UDP 数值以 `0` 占位。Windows 可在命令行手动给 `--iface` 传带空格的网卡名，例如 `--iface "Wi-Fi 2"`。
+
+从 v1.6.0 起，Linux、macOS 和 Windows 的 Agent 会优先识别容器和虚拟机，再根据可读的硬件信息识别物理机。
+识别为物理机时，`virt` 字段为 `physical`。信息不足时为 `unknown`。
 
 ## 运行
 
@@ -86,7 +89,7 @@ monitor-agent --server https://your-hub --token <token>
 
 `src/collect.rs` 中的 `Facts` 与 `Metrics` 两个 struct 直接序列化为线上 JSON，是字段的权威定义。
 
-- **`Facts`** 连接时上报一次：主机名、系统、内核、架构、虚拟化类型、CPU 型号与核数、内存与磁盘总量、本机 IPv4 / IPv6（每族一个，公网地址优先；IPv6 不取临时地址和已废弃地址）
+- **`Facts`** 连接时上报一次：主机名、系统、内核、架构、机型（`virt`）、CPU 型号与核数、内存与磁盘总量、本机 IPv4 / IPv6（每族一个，公网地址优先；IPv6 不取临时地址和已废弃地址）
 - **`Metrics`** 每 `--interval` 秒上报：CPU、负载、内存、swap、磁盘、网卡收发速率与内核累计计数器、TCP / UDP 连接数、进程数、运行时间
 
 `net_rx_total` / `net_tx_total` 为所计网卡的内核 lifetime 计数器之和，原样上报。Linux 的 `boot_id` 取自

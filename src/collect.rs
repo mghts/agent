@@ -4,6 +4,7 @@
 mod linux;
 #[cfg(any(target_os = "macos", windows))]
 mod native;
+mod virtualization;
 
 #[cfg(target_os = "linux")]
 pub use linux::{warn_about_mounts, Collector};

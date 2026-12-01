@@ -121,11 +121,12 @@ pub struct Collector {
     ifaces: Ifaces,
     prev_cpu: Option<(u64, u64)>,
     traffic: Traffic,
+    virt: String,
 }
 
 impl Collector {
     pub fn new(ifaces: Ifaces) -> anyhow::Result<Self> {
-        Ok(Self { ifaces, ..Self::default() })
+        Ok(Self { ifaces, virt: virtualization(), ..Self::default() })
     }
 
     /// The interfaces the traffic totals include at this moment.
@@ -161,7 +162,7 @@ impl Collector {
             os: os_pretty_name(),
             kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into()),
             arch: std::env::consts::ARCH.into(),
-            virt: virtualization(),
+            virt: self.virt.clone(),
             cpu_name,
             cpu_cores,
             agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -874,13 +875,10 @@ fn os_pretty_name() -> String {
         .unwrap_or_else(|| "Linux".into())
 }
 
-/// The virtualization this system runs under, `none` on bare metal. A
-/// container is named rather than the machine whose kernel it shares.
+/// Report the container or hypervisor first, then check firmware for a machine type.
 fn virtualization() -> String {
     let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    container(Path::new("/"), &mounts)
-        .or_else(|| hypervisor().map(Into::into))
-        .unwrap_or_else(|| "none".into())
+    container(Path::new("/"), &mounts).unwrap_or_else(|| machine_type().into())
 }
 
 /// The container this system is, judged from what an unprivileged process
@@ -914,71 +912,48 @@ fn container(root: &Path, mounts: &str) -> Option<String> {
         .then(|| "lxc".into())
 }
 
-/// The hypervisor beneath this system, `None` on bare metal. Xen is asked
-/// first: a PV guest has no CPUID signature, and an HVM guest that offers
-/// Windows the Hyper-V interface presents Microsoft's.
-fn hypervisor() -> Option<&'static str> {
-    if Path::new("/proc/xen").exists() || Path::new("/sys/hypervisor/type").exists() {
-        return Some("xen");
+fn machine_type() -> &'static str {
+    use super::virtualization::{cpu_hypervisor, pc_type, PHYSICAL, UNKNOWN};
+    // A Xen PV guest can run without a CPUID signature.
+    if Path::new("/proc/xen").exists() {
+        return "xen";
     }
-    platform_hypervisor()
-}
-
-/// An x86 hypervisor names itself in CPUID leaf 0x40000000, behind the
-/// hypervisor bit of leaf 1. A KVM guest reads `kvm` that way, or Microsoft's
-/// signature if it is offered the Hyper-V interface. Its DMI strings are the
-/// provider's to choose -- `KVM`, `QEMU`, `Bochs`, `Alibaba Cloud ECS` -- and
-/// would name one hypervisor several ways. A hypervisor that clears the bit
-/// leaves its guest reported as bare metal.
-#[cfg(target_arch = "x86_64")]
-fn platform_hypervisor() -> Option<&'static str> {
-    use std::arch::x86_64::__cpuid;
-    if __cpuid(1).ecx >> 31 == 0 {
-        return None;
+    let hypervisor = read_trim("/sys/hypervisor/type");
+    if hypervisor.as_deref() == Some("xen") {
+        return "xen";
     }
-    let leaf = __cpuid(0x4000_0000);
-    let mut signature = [0; 12];
-    for (bytes, reg) in signature.chunks_mut(4).zip([leaf.ebx, leaf.ecx, leaf.edx]) {
-        bytes.copy_from_slice(&reg.to_le_bytes());
+    if let Some(hypervisor) = cpu_hypervisor() {
+        return hypervisor;
     }
-    Some(match &signature {
-        b"KVMKVMKVM\0\0\0" | b"Linux KVM Hv" => "kvm",
-        b"TCGTCGTCGTCG" => "qemu",
-        b"Microsoft Hv" => "hyper-v",
-        b"VMwareVMware" => "vmware",
-        b"VBoxVBoxVBox" => "virtualbox",
-        b"XenVMMXenVMM" => "xen",
-        b"bhyve bhyve " => "bhyve",
-        _ => "vm",
-    })
-}
-
-/// Without CPUID, QEMU's fw_cfg device marks a QEMU machine whatever its DMI
-/// strings say, and is reported as KVM: no provider runs aarch64 guests on the
-/// emulator alone. Clouds that run no QEMU name themselves in DMI, and each
-/// maps to its hypervisor: Nitro and Compute Engine are KVM, Azure is Hyper-V.
-///
-/// ponytail: a provider's bare-metal instance carries the same DMI vendor and
-/// reads as its hypervisor. Telling the two apart takes the SMBIOS
-/// virtual-machine bit, which only root can read.
-#[cfg(not(target_arch = "x86_64"))]
-fn platform_hypervisor() -> Option<&'static str> {
+    if hypervisor.is_some_and(|kind| !kind.is_empty()) {
+        return "vm";
+    }
     if Path::new("/sys/bus/acpi/devices/QEMU0002:00").exists() {
-        return Some("kvm");
+        return "kvm";
     }
-    let dmi = ["product_name", "sys_vendor"]
-        .map(|f| read_trim(format!("/sys/class/dmi/id/{f}")).unwrap_or_default().to_lowercase())
-        .join(" ");
-    [
-        ("kvm", "kvm"),
-        ("qemu", "kvm"),
-        ("amazon ec2", "kvm"),
-        ("google", "kvm"),
-        ("microsoft", "hyper-v"),
-        ("vmware", "vmware"),
-    ]
-    .into_iter()
-    .find_map(|(word, name)| dmi.contains(word).then_some(name))
+    if Path::new("/proc/device-tree/hypervisor").is_dir() {
+        let xen =
+            read_trim("/proc/device-tree/hypervisor/compatible").is_some_and(|value| value.contains("xen"));
+        return if xen { "xen" } else { "vm" };
+    }
+    if read_trim("/proc/device-tree/compatible")
+        .is_some_and(|value| value.split('\0').any(|kind| matches!(kind, "linux,dummy-virt" | "qemu,virt")))
+    {
+        return "qemu";
+    }
+    let dmi = ["sys_vendor", "product_name", "board_vendor", "board_name"]
+        .map(|field| read_trim(format!("/sys/class/dmi/id/{field}")).unwrap_or_default());
+    // The VM bit is positive evidence when available. An unset or inaccessible
+    // bit says nothing about whether the machine is physical.
+    let bios_vm = fs::read("/sys/firmware/dmi/entries/0-0/raw")
+        .is_ok_and(|raw| raw.len() >= 20 && raw[0] == 0 && raw[1] >= 20 && raw[19] & (1 << 4) != 0);
+    let kind = pc_type(dmi.each_ref().map(String::as_str), bios_vm);
+    if kind == UNKNOWN
+        && read_trim("/proc/device-tree/model").is_some_and(|model| model.starts_with("Raspberry Pi "))
+    {
+        return PHYSICAL;
+    }
+    kind
 }
 
 #[cfg(test)]
@@ -1650,15 +1625,22 @@ mod crosscheck {
         let out = std::process::Command::new("systemd-detect-virt")
             .output()
             .unwrap_or_else(|e| panic!("systemd-detect-virt(1) is what this is checked against: {e}"));
-        let theirs = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let theirs = match theirs.as_str() {
-            "microsoft" => "hyper-v",
-            "oracle" => "virtualbox",
-            "amazon" | "google" => "kvm",
-            other => other,
-        };
-        println!("virt {}", virtualization());
-        assert_eq!(virtualization(), theirs);
+        let output = String::from_utf8_lossy(&out.stdout);
+        let ours = virtualization();
+        println!("virt {ours}");
+        match output.trim() {
+            "none" => assert!(matches!(ours.as_str(), "physical" | "unknown")),
+            "microsoft" => assert_eq!(ours, "hyper-v"),
+            "oracle" => assert_eq!(ours, "virtualbox"),
+            "amazon" => assert_eq!(ours, "kvm"),
+            // Without CPUID, systemd assumes GCE is virtual. Its DMI strings
+            // are shared by guests and bare metal, so the Agent may be unsure.
+            "google" if cfg!(not(target_arch = "x86_64")) => {
+                assert!(matches!(ours.as_str(), "kvm" | "vm" | "unknown"));
+            }
+            "google" => assert_eq!(ours, "kvm"),
+            other => assert_eq!(ours, other),
+        }
     }
 
     /// A missing tool is a failure rather than grounds for passing quietly:

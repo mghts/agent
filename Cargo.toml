@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight monitoring agent for the monitor hub"
@@ -27,6 +27,9 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk", "network"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
 
 [dev-dependencies]
 # Only the tests need a movable clock; the write-deadline arithmetic spans
