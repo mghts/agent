@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 license = "MIT"
 description = "Lightweight monitoring agent for the monitor hub"
@@ -9,7 +9,7 @@ repository = "https://github.com/mghts/agent"
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # A single-threaded runtime suffices: one report every few seconds plus a
 # handful of TCP probes.
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "io-util", "process", "signal"] }
