@@ -65,7 +65,10 @@ impl Collector {
         ]
     }
 
-    pub fn facts(&self) -> Facts {
+    pub fn facts(&mut self) -> Facts {
+        // The report interval may be an hour. Address changes still need to
+        // reach the hub at the facts recheck, and before a reconnect dials.
+        self.networks.refresh(true);
         let held = self
             .networks
             .iter()

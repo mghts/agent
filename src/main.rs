@@ -83,24 +83,47 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
 /// remote hub and suppresses the bare-host upgrade to TLS; without the latter
 /// the flag would dial a port that cannot complete a TLS handshake.
 fn ws_url(server: &str, insecure: bool) -> Result<String> {
+    if server.contains(['?', '#', '\\']) {
+        bail!("server URL must not contain a query, fragment or backslash");
+    }
     let base = server.trim_end_matches('/');
     let scheme = if insecure { "ws" } else { "wss" };
     // Schemes are case-insensitive (RFC 3986), and a phone keyboard capitalises
     // a hand-typed `Https://`; read as a bare host it would never resolve.
-    let (given, rest) = base.split_once("://").unwrap_or(("", base));
+    let (given, rest) = server.split_once("://").unwrap_or(("", base));
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() || rest.starts_with('/') {
+        bail!("server URL has no host");
+    }
     let base = match given.to_ascii_lowercase().as_str() {
         "https" => format!("wss://{rest}"),
         "http" => format!("ws://{rest}"),
         ws @ ("wss" | "ws") => format!("{ws}://{rest}"),
-        _ => format!("{scheme}://{base}"),
+        "" if !server.contains("://") => format!("{scheme}://{base}"),
+        _ => bail!("server URL must use https, http, wss or ws"),
     };
     // RFC 3986 places userinfo before the host, so `127.0.0.1:28080@evil.example.com`
     // reads as loopback to any check that splits at the first colon while the
     // connection goes to the name following it -- bypassing both the refusal below
     // and `--insecure`. A hub address never needs userinfo, so it is rejected.
-    let authority = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
     if authority.contains('@') {
         bail!("server URL must not contain '@': the host is whatever follows it, not what precedes it");
+    }
+    // The socket and the managed updater must agree on the host and port.
+    // In particular, port_u16() alone treats an invalid port as absent.
+    let parsed = authority
+        .parse::<tokio_tungstenite::tungstenite::http::uri::Authority>()
+        .context("invalid server address")?;
+    let host = parsed.host();
+    if host.is_empty()
+        || (host.starts_with('[')
+            && host[1..].strip_suffix(']').and_then(|ip| ip.parse::<std::net::Ipv6Addr>().ok()).is_none())
+    {
+        bail!("invalid server host");
+    }
+    if host.len() != authority.len() && parsed.port_u16().is_none_or(|port| port == 0) {
+        bail!("server port must be between 1 and 65535");
     }
     if base.starts_with("ws://") && !insecure && !is_loopback(&base) {
         bail!(
@@ -846,6 +869,23 @@ mod tests {
         assert_eq!(ws_url("wss://hub.example.com", false).unwrap(), "wss://hub.example.com/api/agent/ws");
         assert_eq!(ws_url("HTTPS://hub.example.com", false).unwrap(), "wss://hub.example.com/api/agent/ws");
         assert!(ws_url("HTTP://hub.example.com", false).is_err(), "plaintext whatever its case");
+        assert_eq!(
+            ws_url("hub.example.com:8443/monitor/", false).unwrap(),
+            "wss://hub.example.com:8443/monitor/api/agent/ws"
+        );
+        for bad in [
+            "",
+            "https://",
+            "ftp://hub.example",
+            "https://host:70000",
+            "host:0",
+            "host:",
+            "https://host?q=1",
+            "hub.example#fragment",
+            "https://[bogus]:80",
+        ] {
+            assert!(ws_url(bad, false).is_err(), "{bad}");
+        }
     }
 
     /// `--insecure` covers a hub reached at ip:port with no TLS: it permits the
