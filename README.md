@@ -101,6 +101,14 @@ IPv4：NAT 的公网地址不在网卡上，hub 只有看到一条 IPv4 连接�
 
 协议说明见文档站的[架构与协议](https://monitor-document.pages.dev/dev/architecture)。
 
+## 网络检测
+
+Agent 1.7.0 支持 Hub 1.15.0 下发的网络检测任务。沿用已有连接和节点凭据，无需安装 Bash 脚本、开放新的入站端口或在节点配置第三方密钥。旧 Hub 仍可接收常规指标。
+
+在 Hub 后台「网络检测」按节点开启。流媒体检测从节点直连选定平台，可选 DNS 比对。IP 质量检测通过 ipify 或 icanhazip.com 获取出口地址，由 Hub 负责黑名单查询。可选的 TCP 25 出站检测仅尝试连接固定的 Gmail 收件服务器，不发送邮件。
+
+任务只接受预设平台、协议和有限范围内的并发、超时及重试参数。没有 IPv6 路由、TLS 验证失败、超时或服务拒绝请求时可能无法判断解锁状态。升级和验收步骤见 [Hub 网络检测说明](https://github.com/mghts/monitor/blob/main/NETWORK_CHECKS.md)。
+
 ## 构建
 
 需要 Rust stable。

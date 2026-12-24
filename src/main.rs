@@ -1,6 +1,7 @@
 //! monitor-agent: reports one host to a monitor hub over WebSocket.
 
 mod collect;
+mod diagnostics;
 mod upgrade;
 
 const UPDATE_READY: &str = "monitor-agent-ready";
@@ -436,12 +437,14 @@ async fn session(
 
     let mut hello = serde_json::to_value(&facts)?;
     if let Some(fields) = hello.as_object_mut() {
+        fields.insert("diagnostics".into(), 1.into());
         fields.extend(collector.capacities().map(|(k, v)| (k.to_owned(), v.into())));
     }
     send(&mut ws, notify("hello", hello), remaining(last_frame)).await?;
 
     let (result_tx, mut result_rx) = mpsc::channel::<Message>(64);
     let mut ping_tasks: Vec<(PingTask, tokio::task::JoinHandle<()>)> = Vec::new();
+    let mut diagnostic: Option<tokio::task::JoinHandle<()>> = None;
     let mut sticky = Sticky::default();
     // The baseline is taken a second before the first report, which then
     // measures CPU and network over that second rather than over nothing --
@@ -497,6 +500,16 @@ async fn session(
                                 if let Ok(tasks) = serde_json::from_value::<Vec<PingTask>>(rpc.params) {
                                     respawn_ping_tasks(&mut ping_tasks, tasks, &result_tx);
                                 }
+                            } else if rpc.method == "diagnostics.run" {
+                                if diagnostic.as_ref().is_none_or(|h| h.is_finished()) {
+                                    if let Some(job) = diagnostics::Job::parse(rpc.params) {
+                                        let tx = result_tx.clone();
+                                        diagnostic = Some(tokio::spawn(async move {
+                                            let report = job.run().await;
+                                            let _ = tx.send(notify("diagnostics.result", report)).await;
+                                        }));
+                                    }
+                                }
                             } else if rpc.method == "capabilities" {
                                 if let Ok(caps) = serde_json::from_value::<Capabilities>(rpc.params) {
                                     sticky = Sticky::new(caps.sticky);
@@ -514,6 +527,9 @@ async fn session(
         }
     };
 
+    if let Some(job) = diagnostic {
+        job.abort();
+    }
     for (_, handle) in ping_tasks {
         handle.abort();
     }

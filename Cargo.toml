@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "1.6.2"
+version = "1.7.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight monitoring agent for the monitor hub"
@@ -20,6 +20,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 if-addrs = "0.15.0"
