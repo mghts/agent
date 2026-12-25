@@ -438,6 +438,7 @@ async fn session(
     let mut hello = serde_json::to_value(&facts)?;
     if let Some(fields) = hello.as_object_mut() {
         fields.insert("diagnostics".into(), 1.into());
+        fields.insert("smtp_matrix".into(), true.into());
         fields.extend(collector.capacities().map(|(k, v)| (k.to_owned(), v.into())));
     }
     send(&mut ws, notify("hello", hello), remaining(last_frame)).await?;
